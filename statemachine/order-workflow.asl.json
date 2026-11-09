@@ -1,0 +1,53 @@
+{
+  "Comment": "Read-only order validation and simulated payment lab; independent of stream processing",
+  "StartAt": "ValidateOrder",
+  "TimeoutSeconds": 180,
+  "States": {
+    "ValidateOrder": {
+      "Type": "Task",
+      "Resource": "${ValidationFunctionArn}",
+      "TimeoutSeconds": 20,
+      "ResultPath": "$.validation",
+      "Retry": [{
+        "ErrorEquals": ["com.example.orders.OrderValidationUnavailableException", "Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException", "States.Timeout", "Sandbox.Timedout"],
+        "IntervalSeconds": 1, "BackoffRate": 2, "MaxAttempts": 2
+      }],
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.workflowError", "Next": "ValidationFailed"}],
+      "Next": "IsOrderValid"
+    },
+    "IsOrderValid": {
+      "Type": "Choice",
+      "Choices": [{"Variable": "$.validation.valid", "BooleanEquals": true, "Next": "SimulatePayment"}],
+      "Default": "InvalidOrder"
+    },
+    "SimulatePayment": {
+      "Type": "Task",
+      "Resource": "${PaymentFunctionArn}",
+      "TimeoutSeconds": 20,
+      "Parameters": {
+        "orderId.$": "$.validation.orderId",
+        "paymentMode.$": "$.validation.paymentMode",
+        "amount.$": "$.validation.amount",
+        "transientFailures.$": "$.validation.transientFailures",
+        "retryCount.$": "$$.State.RetryCount"
+      },
+      "ResultPath": "$.payment",
+      "Retry": [{
+        "ErrorEquals": ["com.example.orders.TransientPaymentException", "Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException", "States.Timeout", "Sandbox.Timedout"],
+        "IntervalSeconds": 1, "BackoffRate": 2, "MaxAttempts": 3
+      }],
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.workflowError", "Next": "PaymentFailed"}],
+      "Next": "IsPaymentApproved"
+    },
+    "IsPaymentApproved": {
+      "Type": "Choice",
+      "Choices": [{"Variable": "$.payment.status", "StringEquals": "APPROVED", "Next": "WorkflowSucceeded"}],
+      "Default": "PaymentDeclined"
+    },
+    "WorkflowSucceeded": {"Type": "Succeed"},
+    "InvalidOrder": {"Type": "Fail", "Error": "InvalidOrder", "Cause": "Order missing, invalid, or simulation options invalid"},
+    "ValidationFailed": {"Type": "Fail", "Error": "OrderValidationFailed", "Cause": "Validation task failed after configured retries; inspect execution history"},
+    "PaymentDeclined": {"Type": "Fail", "Error": "PaymentDeclined", "Cause": "Simulated payment was declined; no charge occurred"},
+    "PaymentFailed": {"Type": "Fail", "Error": "PaymentProcessingFailed", "Cause": "Simulation failed or retries exhausted; no charge occurred"}
+  }
+}

@@ -1,0 +1,533 @@
+﻿AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Milestone 5 order platform with an independent simulated payment workflow
+Parameters:
+  CognitoDomainPrefix:
+    Type: String
+    Default: order-platform-dev
+    MinLength: 1
+    MaxLength: 50
+    AllowedPattern: '^(?!.*(?:aws|amazon|cognito))[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$'
+    Description: Managed login prefix, with account ID appended; must be unique in us-east-1.
+Rules:
+  RequiredRegion:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', us-east-1]
+        AssertDescription: Deploy this learning project in us-east-1.
+Globals:
+  Function:
+    Runtime: java17
+    CodeUri: .
+    MemorySize: 512
+    Timeout: 15
+    Environment:
+      Variables:
+        ORDERS_TABLE: !Ref OrdersTable
+Resources:
+  ValidationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  PaymentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  WorkflowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/states/${AWS::StackName}-order-workflow'
+      RetentionInDays: 14
+  ValidationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ValidateExistingOrders
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt OrdersTable.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ValidationLogGroup}:log-stream:*'
+  PaymentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LogSimulationOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${PaymentLogGroup}:log-stream:*'
+  OrderValidationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: com.example.orders.OrderValidationHandler::handleRequest
+      Role: !GetAtt ValidationRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref ValidationLogGroup
+        LogFormat: Text
+  PaymentSimulationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: com.example.orders.PaymentSimulationHandler::handleRequest
+      Role: !GetAtt PaymentRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref PaymentLogGroup
+        LogFormat: Text
+  OrderWorkflowRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: states.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${AWS::StackName}-order-workflow'
+      Policies:
+        - PolicyName: InvokeOrderWorkflowTasks
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: [!GetAtt OrderValidationFunction.Arn, !GetAtt PaymentSimulationFunction.Arn]
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${WorkflowLogGroup}:log-stream:*'
+              # These CloudWatch Logs delivery APIs require Resource '*'.
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                Resource: '*'
+  OrderWorkflow:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub '${AWS::StackName}-order-workflow'
+      Type: STANDARD
+      Role: !GetAtt OrderWorkflowRole.Arn
+      DefinitionUri: statemachine/order-workflow.asl.json
+      DefinitionSubstitutions:
+        ValidationFunctionArn: !GetAtt OrderValidationFunction.Arn
+        PaymentFunctionArn: !GetAtt PaymentSimulationFunction.Arn
+      Logging:
+        Level: ERROR
+        IncludeExecutionData: false
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt WorkflowLogGroup.Arn
+  OrdersUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      UserPoolTier: ESSENTIALS
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      UsernameConfiguration:
+        CaseSensitive: false
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+  OrdersResourceServer:
+    Type: AWS::Cognito::UserPoolResourceServer
+    Properties:
+      UserPoolId: !Ref OrdersUserPool
+      Identifier: orders
+      Name: Orders API
+      Scopes:
+        - ScopeName: read
+          ScopeDescription: Retrieve orders
+        - ScopeName: write
+          ScopeDescription: Create orders
+  OrdersUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    DependsOn: OrdersResourceServer
+    Properties:
+      UserPoolId: !Ref OrdersUserPool
+      ClientName: !Sub '${AWS::StackName}-postman'
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, orders/read, orders/write]
+      SupportedIdentityProviders: [COGNITO]
+      CallbackURLs: ['https://oauth.pstmn.io/v1/browser-callback']
+      DefaultRedirectURI: 'https://oauth.pstmn.io/v1/browser-callback'
+      ExplicitAuthFlows: [ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 15
+      IdTokenValidity: 15
+      RefreshTokenValidity: 1
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+  OrdersUserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref OrdersUserPool
+      Domain: !Sub '${CognitoDomainPrefix}-${AWS::AccountId}'
+      ManagedLoginVersion: 2
+  OrdersManagedLoginBranding:
+    Type: AWS::Cognito::ManagedLoginBranding
+    DependsOn: OrdersUserPoolDomain
+    Properties:
+      UserPoolId: !Ref OrdersUserPool
+      ClientId: !Ref OrdersUserPoolClient
+      UseCognitoProvidedValues: true
+  OrdersApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: '$default'
+      Auth:
+        DefaultAuthorizer: CognitoJwtAuthorizer
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: '$request.header.Authorization'
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${OrdersUserPool}'
+              audience: [!Ref OrdersUserPoolClient]
+            AuthorizationScopes: [orders/read]
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","routeKey":"$context.routeKey","status":"$context.status","integrationError":"$context.integrationErrorMessage"}'
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${AWS::StackName}-Orders'
+      BillingMode: PAY_PER_REQUEST
+      StreamSpecification:
+        StreamViewType: NEW_IMAGE
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  ProcessorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  ProcessorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ProcessOrders
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt OrdersTable.Arn
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !GetAtt OrderEventBus.Arn
+              - Effect: Allow
+                Action: [dynamodb:DescribeStream, dynamodb:GetRecords, dynamodb:GetShardIterator]
+                Resource: !GetAtt OrdersTable.StreamArn
+              - Effect: Allow
+                Action: dynamodb:ListStreams
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ProcessorLogGroup}:log-stream:*'
+  OrderProcessorFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: NotificationQueuePolicy
+    Properties:
+      Handler: com.example.orders.OrderProcessorHandler::handleRequest
+      Role: !GetAtt ProcessorRole.Arn
+      Environment:
+        Variables:
+          ORDER_EVENT_BUS: !Ref OrderEventBus
+      LoggingConfig:
+        LogGroup: !Ref ProcessorLogGroup
+        LogFormat: Text
+      Events:
+        OrderInserted:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt OrdersTable.StreamArn
+            StartingPosition: TRIM_HORIZON
+            BatchSize: 10
+            Enabled: true
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            MaximumRetryAttempts: -1
+            MaximumRecordAgeInSeconds: -1
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"eventName":["INSERT"]}'
+  OrderEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub '${AWS::StackName}-orders'
+  OrderProcessedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventBusName: !Ref OrderEventBus
+      EventPattern:
+        source: [com.example.orders]
+        detail-type: [OrderProcessed]
+      State: ENABLED
+      Targets:
+        - Id: OrderNotifications
+          Arn: !GetAtt NotificationQueue.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 86400
+            MaximumRetryAttempts: 185
+  NotificationDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-notifications-dlq'
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+      RedriveAllowPolicy:
+        redrivePermission: byQueue
+        sourceQueueArns:
+          - !Sub 'arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${AWS::StackName}-notifications'
+  NotificationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-notifications'
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 180
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationDeadLetterQueue.Arn
+        maxReceiveCount: 3
+  NotificationQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref NotificationQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: events.amazonaws.com}
+            Action: sqs:SendMessage
+            Resource: !GetAtt NotificationQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt OrderProcessedRule.Arn
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+  OrderNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-order-notifications'
+  NotificationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  NotificationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: NotifyOrders
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt NotificationQueue.Arn
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref OrderNotificationTopic
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${NotificationLogGroup}:log-stream:*'
+  NotificationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: com.example.orders.NotificationHandler::handleRequest
+      Role: !GetAtt NotificationRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          NOTIFICATION_TOPIC_ARN: !Ref OrderNotificationTopic
+      LoggingConfig:
+        LogGroup: !Ref NotificationLogGroup
+        LogFormat: Text
+      Events:
+        NotificationMessages:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt NotificationQueue.Arn
+            BatchSize: 5
+            MaximumBatchingWindowInSeconds: 0
+            FunctionResponseTypes: [ReportBatchItemFailures]
+  CreateLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  GetLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  CreateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CreateOrder
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt OrdersTable.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${CreateLogGroup}:log-stream:*'
+  GetRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: GetOrder
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt OrdersTable.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${GetLogGroup}:log-stream:*'
+  CreateOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: com.example.orders.CreateOrderHandler::handleRequest
+      Role: !GetAtt CreateRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref CreateLogGroup
+        LogFormat: Text
+      Events:
+        CreateOrder:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /orders
+            Method: POST
+            PayloadFormatVersion: '2.0'
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+              AuthorizationScopes: [orders/write]
+  GetOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: com.example.orders.GetOrderHandler::handleRequest
+      Role: !GetAtt GetRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref GetLogGroup
+        LogFormat: Text
+      Events:
+        GetOrder:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /orders/{orderId}
+            Method: GET
+            PayloadFormatVersion: '2.0'
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+              AuthorizationScopes: [orders/read]
+Outputs:
+  OrderWorkflowArn:
+    Value: !Ref OrderWorkflow
+  OrderWorkflowLogGroupName:
+    Value: !Ref WorkflowLogGroup
+  OrderEventBusName:
+    Value: !Ref OrderEventBus
+  NotificationQueueUrl:
+    Value: !Ref NotificationQueue
+  NotificationDeadLetterQueueUrl:
+    Value: !Ref NotificationDeadLetterQueue
+  OrderNotificationTopicArn:
+    Value: !Ref OrderNotificationTopic
+  ApiUrl:
+    Value: !Sub 'https://${OrdersApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+  CognitoUserPoolId:
+    Value: !Ref OrdersUserPool
+  CognitoAppClientId:
+    Value: !Ref OrdersUserPoolClient
+  CognitoIssuerUrl:
+    Value: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${OrdersUserPool}'
+  CognitoLoginBaseUrl:
+    Value: !Sub 'https://${OrdersUserPoolDomain}.auth.${AWS::Region}.amazoncognito.com'
+  CognitoAuthorizationEndpoint:
+    Value: !Sub 'https://${OrdersUserPoolDomain}.auth.${AWS::Region}.amazoncognito.com/oauth2/authorize'
+  CognitoTokenEndpoint:
+    Value: !Sub 'https://${OrdersUserPoolDomain}.auth.${AWS::Region}.amazoncognito.com/oauth2/token'
+  CognitoCallbackUrl:
+    Value: 'https://oauth.pstmn.io/v1/browser-callback'
+  CognitoScopes:
+    Value: 'openid email orders/read orders/write'
+
+
