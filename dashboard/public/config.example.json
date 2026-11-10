@@ -1,0 +1,8 @@
+{
+  "region": "us-east-1",
+  "userPoolId": "REPLACE_FROM_CognitoUserPoolId_OUTPUT",
+  "clientId": "REPLACE_FROM_DashboardAppClientId_OUTPUT",
+  "loginBaseUrl": "https://REPLACE_WITH_COGNITO_DOMAIN.auth.us-east-1.amazoncognito.com",
+  "graphqlUrl": "https://REPLACE_WITH_API_ID.appsync-api.us-east-1.amazonaws.com/graphql",
+  "redirectUri": "http://localhost:5173/"
+}

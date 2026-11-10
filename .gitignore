@@ -4,6 +4,10 @@ target/
 *.iml
 .m2/
 .tools/
+node_modules/
+dist/
+coverage/
+dashboard/public/config.local.json
 
 # Local credentials, environment configuration, and tokens (at any depth).
 .aws/

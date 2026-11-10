@@ -1,0 +1,41 @@
+schema {
+  query: Query
+  mutation: Mutation
+  subscription: Subscription
+}
+
+type Order @aws_cognito_user_pools @aws_iam {
+  orderId: ID!
+  customerId: String!
+  productId: String!
+  quantity: Int!
+  price: String!
+  status: String!
+  eventId: ID
+  updatedAt: AWSDateTime
+}
+
+input OrderUpdateInput {
+  orderId: ID!
+  customerId: String!
+  productId: String!
+  quantity: Int!
+  price: String!
+  status: String!
+  eventId: ID!
+  updatedAt: AWSDateTime!
+}
+
+type Query {
+  getOrder(orderId: ID!): Order @aws_cognito_user_pools
+}
+
+type Mutation {
+  publishOrderUpdate(input: OrderUpdateInput!): Order @aws_iam
+}
+
+type Subscription {
+  onOrderUpdate(orderId: ID!): Order
+    @aws_subscribe(mutations: ["publishOrderUpdate"])
+    @aws_cognito_user_pools
+}

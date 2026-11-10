@@ -1,4 +1,70 @@
-# AWS Real-Time Order Processing Platform — Milestone 5
+# AWS Real-Time Order Processing Platform — Milestone 6
+
+## Milestone 6: local AppSync dashboard implementation
+
+Milestone 6 backend is deployed; the approved change set reached **UPDATE_COMPLETE**. The React frontend remains undeployed. See [MILESTONE_6_DEPLOYMENT.md](MILESTONE_6_DEPLOYMENT.md) for live verification and authentication blockers, [MILESTONE_6_CHANGE_SET.md](MILESTONE_6_CHANGE_SET.md) for the approved changes, and [MILESTONE_6_PLAN.md](MILESTONE_6_PLAN.md) for IAM and delivery limitations.
+
+```mermaid
+flowchart LR
+  Orders[(Existing Orders)] --> Streams[Existing DynamoDB Streams worker]
+  Streams --> Bus[Existing EventBridge bus]
+  Bus --> Queue[Existing SQS → notification Lambda → SNS]
+  Bus --> Publisher[New AppSync publisher Lambda]
+  Publisher -. consistent GetItem .-> Orders
+  Publisher -->|IAM signed mutation| AppSync[New AppSync API]
+  Cognito[Existing Cognito pool / new dashboard client] --> Browser[React dashboard]
+  Browser -->|Cognito query and subscription| AppSync
+  AppSync -. GetItem only .-> Orders
+```
+
+The existing order lifecycle, notification pipeline, Postman client, HTTP API authorizer, and manual Step Functions workflow remain unchanged. The new GraphQL API exposes getOrder, an IAM-only publishOrderUpdate mutation, and a Cognito-only onOrderUpdate subscription filtered by orderId. Browser users cannot publish updates. The Order type allows both authentication modes so backend mutation results can reach browser subscribers. Unit price is a String to preserve decimal precision.
+
+### Run the React dashboard after an approved deployment
+
+Use Node.js **22.22.2 or newer in the Node 22 line** (or a supported newer LTS), npm, Java 17, Maven, and a current SAM CLI. The globally installed Node 16 and older SAM versions are insufficient. No hosting resources are created. These commands run locally:
+
+```powershell
+Set-Location C:\Projects\aws-order-platform\dashboard
+npm ci
+Copy-Item public/config.example.json public/config.local.json
+# Fill in the public configuration values described below.
+npm test
+npm run build
+npm run dev
+```
+
+The development URL must be exactly http://localhost:5173/, including the trailing slash. DashboardCallbackUrl registers that URL for callback and logout; change it to your HTTPS root URL for future hosting. Use the same hostname throughout; 127.0.0.1 is a different origin. No current stack outputs include the new resources until deployment is approved.
+
+Set public/config.local.json from the future stack outputs:
+
+| Configuration | Stack output/value |
+| --- | --- |
+| region | us-east-1 |
+| userPoolId | CognitoUserPoolId |
+| clientId | **DashboardAppClientId**, not the Postman client |
+| loginBaseUrl | CognitoLoginBaseUrl |
+| graphqlUrl | AppSyncGraphqlUrl |
+| redirectUri | DashboardCallbackUrl |
+
+These identifiers and endpoints are public configuration. Do not add tokens, credentials, passwords, or client secrets. The local file, node_modules, dist, and test coverage are ignored by Git. The build copies the local public configuration if present; review it before sharing a build.
+
+Choose Sign in securely and use an existing Cognito account. The public client uses Authorization Code + PKCE S256, verifies state and nonce, and stores only the ID token in sessionStorage. AppSync verifies the JWT signature, pool and client. The dashboard requests openid/email and uses the **ID token**; existing REST/Postman testing continues to use its separate client, **access token**, and orders/read or orders/write scopes. There is no browser client secret, API key, or AWS credential. Sign in again when the 15-minute session expires; refresh tokens are deliberately discarded.
+
+### Verification
+
+Run the existing Java checks from the project root:
+
+```powershell
+mvn clean test
+sam build --profile order-platform --region us-east-1
+sam validate --lint --profile order-platform --region us-east-1
+```
+
+After a separately approved deployment, sign in and select Watch order with a known order ID. The dashboard establishes a subscription and waits for start_ack before fetching one consistent snapshot. Processing updates arrive through WebSocket, without polling. Create sample orders using the existing authenticated Postman POST /orders flow and paste the returned ID. If processing wins the race, the first displayed status is already PROCESSED; observing PENDING is timing dependent. The dashboard never delays the worker or fabricates a transition. Developer Tools should show one snapshot per subscription/reconnection and subscription frames for live updates, not repeated timed queries.
+
+Verify missing/invalid tokens reject queries/subscriptions; a Cognito token must also be rejected for publishOrderUpdate. Verify publisher logs contain appSyncUpdatePublished for the order/event ID, and confirm existing SQS/SNS processing still succeeds. These are future live checks, not claims of local end-to-end verification. Existing notification queues, DLQ and SNS subscriptions are untouched.
+
+The browser merges duplicate event IDs, rejects status regression, and takes a new snapshot on reconnect. Subscriptions have no replay, exhausted publisher retries have no new DLQ, and the existing processor's database/event dual-write gap remains. Fast transitions or offline periods can skip visible intermediate states. Authentication currently permits any dashboard-client user to read a known order ID: there is no per-customer ownership enforcement. Use sample data only. See the plan for full tradeoffs and IAM details. Local tests cover publisher signing/failures, schema authorization boundaries, subscription acknowledgments, stale snapshots, duplicates, PKCE callback validation, and dashboard rendering.
 
 Postman → Cognito managed login (Authorization Code + PKCE) → API Gateway HTTP API JWT authorizer → Java 17 Lambda → DynamoDB Orders → DynamoDB Streams → OrderProcessorFunction → DynamoDB status update → EventBridge custom bus/rule → SQS standard queue → NotificationFunction → SNS topic.
 
