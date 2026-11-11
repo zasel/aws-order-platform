@@ -5,7 +5,7 @@ Prepared 2026-11-11 in account 839325698735, profile order-platform, region us-e
 - Support stack: **aws-order-platform-dev-cicd**.
 - Change set: **milestone8-phase1-support**.
 - ARN: arn:aws:cloudformation:us-east-1:839325698735:changeSet/milestone8-phase1-support/81034625-e4e5-446d-86df-7d64417790ea.
-- Status: **CREATE_COMPLETE / AVAILABLE — NOT EXECUTED**.
+- Initial review status: CREATE_COMPLETE / AVAILABLE. Executed after explicit approval on 2026-11-11; support stack reached CREATE_COMPLETE. See MILESTONE_8_PHASE_1_DEPLOYMENT.md for verification and the AWS-created initial Source failure.
 - New stack shell: REVIEW_IN_PROGRESS, expected for an unexecuted CREATE change set; no support resources exist yet.
 - Existing application aws-order-platform-dev remains UPDATE_COMPLETE with unchanged LastUpdatedTime 2026-11-11T14:22:39.423000Z. It was read, not updated.
 

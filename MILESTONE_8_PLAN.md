@@ -1,6 +1,6 @@
 # Milestone 8 — CI/CD and Lambda deployment strategies
 
-Subsequent Phase 1 review: see MILESTONE_8_PHASE_1_CHANGE_SET.md for the verified user-supplied connection and unexecuted support-stack change set. Phase 1 now has a standalone nine-resource template with a code-only role and no alias/CodeDeploy permissions. The original generic future-phase design and initial local-only status below are retained for context; no application deployment or support-stack execution has occurred.
+Subsequent Phase 1 deployment: source commit d60250718a5322af03ecc30646ccc90e148471d7 is published and the approved nine-resource support stack reached CREATE_COMPLETE. See MILESTONE_8_PHASE_1_DEPLOYMENT.md for verification and the AWS-created initial Source failure. No manual pipeline start, retry, application deployment, alias bootstrap or CodeDeploy enablement occurred. The original generic future-phase design and initial local-only status below are retained for context.
 
 ## Status and approval boundary
 
