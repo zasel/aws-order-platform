@@ -2,7 +2,7 @@
 import copy
 import json
 from pathlib import Path
-import boto3
+from types import SimpleNamespace
 from samcli.yamlhelper import yaml_parse
 from samtranslator.parser.parser import Parser
 from samtranslator.translator.translator import Translator
@@ -18,7 +18,8 @@ def expand(template):
         if resource['Type'] == 'AWS::AppSync::GraphQLSchema':
             p['Definition'] = Path(p.pop('DefinitionS3Location')).read_text()
     params = {n: p['Default'] for n, p in t.get('Parameters', {}).items() if 'Default' in p}
-    return Translator({}, Parser(), boto_session=boto3.Session(region_name='us-east-1')).translate(t, params)['Resources']
+    # Translator only needs the region. Never discover credentials/config or contact AWS.
+    return Translator({}, Parser(), boto_session=SimpleNamespace(region_name='us-east-1')).translate(t, params)['Resources']
 
 def main():
     root = yaml_parse(Path('template.yaml').read_text(encoding='utf-8-sig'))
@@ -51,7 +52,25 @@ def main():
                          'deletions': removed, 'existingLambdaFunctionDefinitionsUnchanged': True,
                          'replacementCaveat': 'Enabling the alias changes the existing Lambda invoke permission target; that permission is recreated, not the function or API.'}
     Path('.aws-sam/m8-strategy-review.json').write_text(json.dumps(results, indent=2))
+    # Model the separately approved second release, with changed read code only.
+    bootstrap = expand(render(root, 'Bootstrap'))
+    canary_source = render(root, 'Canary10Percent5Minutes')
+    canary_source['Resources']['GetOrderFunction']['Properties']['CodeUri'] = 's3://offline-audit-placeholder/new-read-code.zip'
+    canary = expand(canary_source)
+    for name, resource in bootstrap.items():
+        if resource['Type'] == 'AWS::Lambda::Function' and name != 'GetOrderFunction':
+            assert resource == canary[name], name
+    old_versions = [n for n in bootstrap if bootstrap[n]['Type'] == 'AWS::Lambda::Version']
+    assert all(bootstrap[n]['DeletionPolicy'] == 'Retain' for n in old_versions)
+    phase2 = {'comparison': 'Canary with new read artifact versus completed Bootstrap',
+              'additions': {n: canary[n]['Type'] for n in sorted(set(canary) - set(bootstrap))},
+              'modifications': sorted(n for n in bootstrap.keys() & canary.keys() if bootstrap[n] != canary[n]),
+              'removedLogicalResources': sorted(set(bootstrap) - set(canary)),
+              'oldPhysicalVersionsRetained': old_versions,
+              'otherSevenFunctionDefinitionsUnchanged': True}
+    Path('.aws-sam/m8-phase2-transformation-review.json').write_text(json.dumps(phase2, indent=2))
     print(json.dumps(results, indent=2))
+    print(json.dumps(phase2, indent=2))
 
 if __name__ == '__main__':
     main()

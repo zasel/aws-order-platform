@@ -1,11 +1,22 @@
 """Render optional read-path deployment strategies. Never calls AWS or deploys."""
 import argparse
 import copy
+import json
 from pathlib import Path
 from samcli.yamlhelper import yaml_dump, yaml_parse
 
 STRATEGIES = ('None', 'Bootstrap', 'AllAtOnce', 'Canary10Percent5Minutes', 'Linear10PercentEvery1Minute')
 EXTRA_RESOURCES = {'ReadDeploymentRole', 'ReadAliasErrors', 'ReadAliasThrottles', 'ReadApi5xx'}
+
+
+def release_strategy(path):
+    config = json.loads(Path(path).read_text(encoding='utf-8'))
+    mode = config.get('strategy')
+    expected = {'strategy': mode, 'function': 'GetOrderFunction', 'alias': 'live',
+                'requiresExistingAlias': mode == 'Canary10Percent5Minutes'}
+    if mode not in ('Bootstrap', 'Canary10Percent5Minutes') or config != expected:
+        raise ValueError('Invalid Phase 2 release configuration')
+    return mode
 
 def render(template, strategy):
     if strategy not in STRATEGIES:
@@ -89,8 +100,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--template', type=Path, default=Path('template.yaml'))
     parser.add_argument('--strategy', choices=STRATEGIES, default='None')
+    parser.add_argument('--release-config', type=Path)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
+    if args.release_config:
+        args.strategy = release_strategy(args.release_config)
     source = args.template.resolve()
     template = yaml_parse(source.read_text(encoding='utf-8-sig'))
     result = normalize_local_paths(render(template, args.strategy), source)

@@ -8,7 +8,28 @@ import uuid
 from pathlib import Path
 import boto3
 from samcli.yamlhelper import yaml_dump, yaml_parse
-from ci.render_template import EXTRA_RESOURCES, STRATEGIES, normalize_local_paths, render
+from ci.render_template import EXTRA_RESOURCES, STRATEGIES, normalize_local_paths, render, release_strategy
+
+
+def preserve_other_functions(release, deployed, strategy):
+    """Phase 2 packages new code only for GetOrder; shared Maven output must not update workers."""
+    if strategy == 'None':
+        return release
+    for name, resource in release['Resources'].items():
+        if resource['Type'] == 'AWS::Serverless::Function' and name != 'GetOrderFunction':
+            old = deployed['Resources'][name]
+            uri = old['Properties'].get('CodeUri', deployed.get('Globals', {}).get('Function', {}).get('CodeUri'))
+            if not (isinstance(uri, dict) and 'Bucket' in uri and 'Key' in uri or isinstance(uri, str) and uri.startswith('s3://')):
+                raise ValueError('Existing immutable S3 code artifact required: ' + name)
+            resource['Properties']['CodeUri'] = copy.deepcopy(uri)
+    # Bootstrap must establish the alias on the existing known-good code too.
+    if strategy == 'Bootstrap':
+        old = deployed['Resources']['GetOrderFunction']['Properties']
+        uri = old.get('CodeUri', deployed.get('Globals', {}).get('Function', {}).get('CodeUri'))
+        if not (isinstance(uri, dict) and 'Bucket' in uri and 'Key' in uri or isinstance(uri, str) and uri.startswith('s3://')):
+            raise ValueError('Existing immutable S3 code artifact required: GetOrderFunction')
+        release['Resources']['GetOrderFunction']['Properties']['CodeUri'] = copy.deepcopy(uri)
+    return release
 
 def baseline_resource(resource, read_function=False):
     result = copy.deepcopy(resource)
@@ -32,6 +53,8 @@ def guard(desired, deployed, strategy):
         raise ValueError('Removing an established alias is not a code-only release')
     if old_props.get('DeploymentPreference') and strategy == 'Bootstrap':
         raise ValueError('Removing CodeDeploy resources is not a code-only release')
+    if alias_exists and strategy == 'Bootstrap':
+        raise ValueError('Bootstrap is first adoption only; alias already exists')
     for name in new:
         if baseline_resource(new[name], name == 'GetOrderFunction') != baseline_resource(old[name], name == 'GetOrderFunction'):
             raise ValueError('Existing infrastructure/configuration changed: ' + name)
@@ -46,10 +69,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--template', type=Path, default=Path('template.yaml'))
     parser.add_argument('--strategy', choices=STRATEGIES, default=os.environ.get('DEPLOYMENT_STRATEGY', 'None'))
+    parser.add_argument('--release-config', type=Path)
     parser.add_argument('--stack', default=os.environ.get('TARGET_STACK_NAME', 'aws-order-platform-dev'))
     parser.add_argument('--region', default=os.environ.get('AWS_DEFAULT_REGION', 'us-east-1'))
     parser.add_argument('--output-dir', type=Path, default=Path('.aws-sam/release'))
     args = parser.parse_args()
+    if args.release_config:
+        args.strategy = release_strategy(args.release_config)
     if args.strategy not in os.environ.get('ALLOWED_DEPLOYMENT_STRATEGIES', ','.join(STRATEGIES)).split(','):
         raise ValueError('Strategy not authorized for this CI/CD phase')
     if args.region != 'us-east-1':
@@ -65,7 +91,7 @@ def main():
     deployed = yaml_parse(original) if isinstance(original, str) else original
     source = args.template.resolve(); desired = yaml_parse(source.read_text(encoding='utf-8-sig'))
     guard(desired, deployed, args.strategy)
-    release = normalize_local_paths(render(desired, args.strategy), source)
+    release = preserve_other_functions(normalize_local_paths(render(desired, args.strategy), source), deployed, args.strategy)
     # A code-only pipeline does not silently replace ASL or GraphQL schema artifacts.
     for logical, field in [('OrderWorkflow', 'DefinitionUri'), ('OrderGraphqlSchema', 'DefinitionS3Location')]:
         release['Resources'][logical]['Properties'][field] = deployed['Resources'][logical]['Properties'][field]

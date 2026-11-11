@@ -1,0 +1,6 @@
+{
+  "strategy": "Canary10Percent5Minutes",
+  "function": "GetOrderFunction",
+  "alias": "live",
+  "requiresExistingAlias": true
+}

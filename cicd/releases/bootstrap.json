@@ -1,0 +1,6 @@
+{
+  "strategy": "Bootstrap",
+  "function": "GetOrderFunction",
+  "alias": "live",
+  "requiresExistingAlias": false
+}

@@ -35,6 +35,7 @@ Parameters:
     Type: String
   ConnectionArn:
     AllowedPattern: ^arn:aws:(codeconnections|codestar-connections):us-east-1:[0-9]{12}:connection/[A-Za-z0-9-]+$
+    Default: arn:aws:codeconnections:us-east-1:839325698735:connection/92d8c55a-8b39-4dc2-b3d6-e6cbecd4fecf
     Description: Existing AVAILABLE GitHub connection approved separately
     Type: String
   DeploymentBucket:
@@ -208,8 +209,121 @@ Resources:
             - Fn::Sub: arn:${AWS::Partition}:s3:::${DeploymentBucket}/milestone-7/*
             - Fn::Sub: arn:${AWS::Partition}:s3:::${DeploymentBucket}/${TargetStackName}/*
             - Fn::Sub: ${PipelineArtifacts.Arn}/*
+          - Action:
+            - cloudformation:CreateChangeSet
+            Effect: Allow
+            Resource:
+              Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31
           Version: '2012-10-17'
         PolicyName: Phase1ExistingCodeOnly
+      - PolicyDocument:
+          Statement:
+          - Action:
+            - lambda:GetFunctionCodeSigningConfig
+            - lambda:GetRuntimeManagementConfig
+            - lambda:GetFunctionRecursionConfig
+            - lambda:GetFunctionScalingConfig
+            Effect: Allow
+            Resource:
+              Ref: ApplicationFunctionArns
+          - Action:
+            - lambda:AddPermission
+            Condition:
+              StringEquals:
+                lambda:Principal: events.amazonaws.com
+            Effect: Allow
+            Resource: arn:aws:lambda:us-east-1:839325698735:function:aws-order-platform-dev-AppSyncPublisherFunction-4HgVYpdW0lcK
+          - Action:
+            - lambda:RemovePermission
+            Effect: Allow
+            Resource: arn:aws:lambda:us-east-1:839325698735:function:aws-order-platform-dev-AppSyncPublisherFunction-4HgVYpdW0lcK
+          - Action:
+            - events:DescribeRule
+            - events:ListTargetsByRule
+            - events:ListTagsForResource
+            - events:PutRule
+            - events:PutTargets
+            - events:RemoveTargets
+            Effect: Allow
+            Resource: arn:aws:events:us-east-1:839325698735:rule/aws-order-platform-dev-orders/aws-order-platform-dev-OrderDashboardRule-ZDWMx1KVtTjD
+          - Action:
+            - iam:GetRole
+            - iam:GetRolePolicy
+            - iam:ListRolePolicies
+            - iam:ListAttachedRolePolicies
+            - iam:PutRolePolicy
+            - iam:DeleteRolePolicy
+            Effect: Allow
+            Resource: arn:aws:iam::839325698735:role/aws-order-platform-dev-OrderWorkflowRole-PIETEeMqFvbi
+          - Action:
+            - iam:PassRole
+            Condition:
+              StringEquals:
+                iam:PassedToService: states.amazonaws.com
+            Effect: Allow
+            Resource: arn:aws:iam::839325698735:role/aws-order-platform-dev-OrderWorkflowRole-PIETEeMqFvbi
+          - Action:
+            - states:DescribeStateMachine
+            - states:ListTagsForResource
+            - states:UpdateStateMachine
+            Effect: Allow
+            Resource: arn:aws:states:us-east-1:839325698735:stateMachine:aws-order-platform-dev-order-workflow
+          - Action:
+            - apigateway:GET
+            - apigateway:PUT
+            - apigateway:PATCH
+            Effect: Allow
+            Resource: arn:aws:apigateway:us-east-1::/apis/gjvzitg9u2
+          Version: '2012-10-17'
+        PolicyName: ReviewedExistingResourceUpdates
+      - PolicyDocument:
+          Statement:
+          - Action:
+            - iam:GetRole
+            - iam:GetRolePolicy
+            - iam:ListRolePolicies
+            - iam:ListAttachedRolePolicies
+            Effect: Allow
+            Resource:
+            - arn:aws:iam::839325698735:role/aws-order-platform-dev-AppSyncPublisherRole-9WVyQxXWm9tm
+            - arn:aws:iam::839325698735:role/aws-order-platform-dev-AttachmentRole-zXiSi1NzvPzO
+            - arn:aws:iam::839325698735:role/aws-order-platform-dev-CreateRole-9oJ6H11EpDdR
+            - arn:aws:iam::839325698735:role/aws-order-platform-dev-GetRole-fhTcdTAPs1lW
+            - arn:aws:iam::839325698735:role/aws-order-platform-dev-NotificationRole-89VjxX7pmZyt
+            - arn:aws:iam::839325698735:role/aws-order-platform-dev-ProcessorRole-2kiAlV45JQYi
+            - arn:aws:iam::839325698735:role/aws-order-platform-dev-ValidationRole-xCiVjWjpkd9E
+            - arn:aws:iam::839325698735:role/aws-order-platform-dev-PaymentRole-vwMBHTmEbIQM
+          - Action:
+            - appsync:GetGraphqlApi
+            - appsync:GetGraphqlApiEnvironmentVariables
+            - appsync:ListTagsForResource
+            Effect: Allow
+            Resource: arn:aws:appsync:us-east-1:839325698735:apis/hd33nabtkzg2fltoo3ccbucjdm
+          - Action:
+            - kms:DescribeKey
+            - kms:GetKeyPolicy
+            - kms:GetKeyRotationStatus
+            - kms:ListResourceTags
+            Effect: Allow
+            Resource: arn:aws:kms:us-east-1:839325698735:key/af585caf-1713-4ffd-87e8-bb2c8245c310
+          - Action:
+            - dynamodb:DescribeTable
+            Effect: Allow
+            Resource: arn:aws:dynamodb:us-east-1:839325698735:table/aws-order-platform-dev-Orders
+          - Action:
+            - sqs:GetQueueAttributes
+            Effect: Allow
+            Resource: arn:aws:sqs:us-east-1:839325698735:aws-order-platform-dev-notifications
+          Version: '2012-10-17'
+        PolicyName: ExistingDependencyReads
+      - PolicyDocument:
+          Statement:
+          - Action:
+            - logs:DescribeLogGroups
+            Effect: Allow
+            Resource: '*'
+          Version: '2012-10-17'
+        PolicyName: CloudWatchLogGroupAttributeRead
     Type: AWS::IAM::Role
   MavenReports:
     Condition: ProvisionPipeline

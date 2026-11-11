@@ -26,6 +26,7 @@ phases:
       - sam validate --lint --template-file .aws-sam/release/strategy.yaml --region "$AWS_DEFAULT_REGION"
       - sam validate --lint --template-file cicd/pipeline.yaml --region "$AWS_DEFAULT_REGION"
       - sam validate --lint --template-file cicd/deployment-role.yaml --region "$AWS_DEFAULT_REGION"
+      - sam validate --lint --template-file cicd/phase2.yaml --region "$AWS_DEFAULT_REGION"
       - sam build --template-file .aws-sam/release/strategy.yaml --build-dir .aws-sam/ci-build --region "$AWS_DEFAULT_REGION"
       - sam package --template-file .aws-sam/ci-build/template.yaml --s3-bucket "$DEPLOYMENT_BUCKET" --s3-prefix "releases/$TARGET_STACK_NAME" --output-template-file .aws-sam/release/packaged.yaml --region "$AWS_DEFAULT_REGION"
   post_build:
