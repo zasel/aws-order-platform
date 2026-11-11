@@ -1,0 +1,275 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Optional manual-only Order Platform pipeline; no GitHub connection is created
+Parameters:
+  EnablePipeline:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+    Description: Explicit opt-in; false creates no resources
+  ConnectionArn:
+    Type: String
+    AllowedPattern: '^arn:aws:(codeconnections|codestar-connections):us-east-1:[0-9]{12}:connection/[A-Za-z0-9-]+$'
+    Description: Existing AVAILABLE GitHub connection approved separately
+  FullRepositoryId:
+    Type: String
+    AllowedPattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+    Description: Approved GitHub owner/repository
+  BranchName:
+    Type: String
+    Default: main
+    MinLength: 1
+  TargetStackName:
+    Type: String
+    Default: aws-order-platform-dev
+    AllowedPattern: '^[A-Za-z][A-Za-z0-9-]{0,31}$'
+  DeploymentBucket:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: Existing application deployment-artifact bucket; not the attachment bucket
+  PipelineArtifactBucketName:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: New globally unique bucket name; supply the same name to deployment-role.yaml
+  CloudFormationExecutionRoleArn:
+    Type: String
+    AllowedPattern: '^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$'
+    Description: Reviewed code-only role from deployment-role.yaml; never AdministratorAccess
+Rules:
+  RequiredRegion:
+    Assertions:
+      - Assert: !Equals [!Ref AWS::Region, us-east-1]
+        AssertDescription: Use us-east-1
+Conditions:
+  ProvisionPipeline: !Equals [!Ref EnablePipeline, 'true']
+Resources:
+  PipelineArtifacts:
+    Type: AWS::S3::Bucket
+    Condition: ProvisionPipeline
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref PipelineArtifactBucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - Id: BoundArtifactRetention
+            Status: Enabled
+            ExpirationInDays: 30
+            NoncurrentVersionExpiration: {NoncurrentDays: 30}
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+  PipelineArtifactsPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: ProvisionPipeline
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref PipelineArtifacts
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt PipelineArtifacts.Arn, !Sub '${PipelineArtifacts.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': false}}
+  BuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: ProvisionPipeline
+    Properties:
+      LogGroupName: !Sub '/aws/codebuild/${AWS::StackName}-build'
+      RetentionInDays: 14
+  MavenReports:
+    Type: AWS::CodeBuild::ReportGroup
+    Condition: ProvisionPipeline
+    Properties:
+      Name: !Sub '${AWS::StackName}-maven-tests'
+      Type: TEST
+      ExportConfig: {ExportConfigType: NO_EXPORT}
+  BuildRole:
+    Type: AWS::IAM::Role
+    Condition: ProvisionPipeline
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref AWS::AccountId}
+              ArnEquals: {'aws:SourceArn': !Sub 'arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/${AWS::StackName}-build'}
+      Policies:
+        - PolicyName: TestAndPackageOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${BuildLogGroup}:log-stream:*'
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:GetBucketVersioning]
+                Resource: [!GetAtt PipelineArtifacts.Arn, !Sub 'arn:${AWS::Partition}:s3:::${DeploymentBucket}']
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject]
+                Resource: !Sub '${PipelineArtifacts.Arn}/*'
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${DeploymentBucket}/releases/${TargetStackName}/*'
+              - Effect: Allow
+                Action: [cloudformation:DescribeStacks, cloudformation:GetTemplate]
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${TargetStackName}/*'
+              - Effect: Allow
+                Action: [codebuild:CreateReport, codebuild:UpdateReport, codebuild:BatchPutTestCases]
+                Resource: !GetAtt MavenReports.Arn
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Condition: ProvisionPipeline
+    Properties:
+      Name: !Sub '${AWS::StackName}-build'
+      ServiceRole: !GetAtt BuildRole.Arn
+      Source: {Type: CODEPIPELINE, BuildSpec: buildspec.yml}
+      Artifacts: {Type: CODEPIPELINE}
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: false
+        EnvironmentVariables:
+          - {Name: TARGET_STACK_NAME, Value: !Ref TargetStackName}
+          - {Name: DEPLOYMENT_BUCKET, Value: !Ref DeploymentBucket}
+          - {Name: TEST_REPORT_GROUP_ARN, Value: !GetAtt MavenReports.Arn}
+      TimeoutInMinutes: 30
+      QueuedTimeoutInMinutes: 30
+      ConcurrentBuildLimit: 1
+      LogsConfig:
+        CloudWatchLogs: {Status: ENABLED, GroupName: !Ref BuildLogGroup}
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Condition: ProvisionPipeline
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codepipeline.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ManualTargetStackRelease
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [codeconnections:UseConnection, codestar-connections:UseConnection]
+                Resource: !Ref ConnectionArn
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:GetBucketVersioning]
+                Resource: !GetAtt PipelineArtifacts.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject]
+                Resource: !Sub '${PipelineArtifacts.Arn}/*'
+              - Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds]
+                Resource: !GetAtt BuildProject.Arn
+              - Effect: Allow
+                Action: [cloudformation:CreateChangeSet, cloudformation:DeleteChangeSet, cloudformation:DescribeChangeSet, cloudformation:DescribeStacks, cloudformation:DescribeStackEvents, cloudformation:GetTemplate, cloudformation:ExecuteChangeSet]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${TargetStackName}/*'
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/pipeline-reviewed-${TargetStackName}/*'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !Ref CloudFormationExecutionRoleArn
+                Condition: {StringEquals: {'iam:PassedToService': cloudformation.amazonaws.com}}
+  OrderPipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Condition: ProvisionPipeline
+    Properties:
+      Name: !Ref AWS::StackName
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      RestartExecutionOnUpdate: false
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore: {Type: S3, Location: !Ref PipelineArtifacts}
+      Variables:
+        - Name: DeploymentStrategy
+          DefaultValue: None
+          Description: None, Bootstrap, AllAtOnce, Canary10Percent5Minutes or Linear10PercentEvery1Minute
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: GitHubSource
+              ActionTypeId: {Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: '1'}
+              Configuration:
+                ConnectionArn: !Ref ConnectionArn
+                FullRepositoryId: !Ref FullRepositoryId
+                BranchName: !Ref BranchName
+                DetectChanges: 'false'
+                OutputArtifactFormat: CODE_ZIP
+              OutputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+        - Name: BuildAndTest
+          Actions:
+            - Name: MavenAndSAM
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              InputArtifacts: [{Name: SourceOutput}]
+              OutputArtifacts: [{Name: BuildOutput}]
+              Configuration:
+                ProjectName: !Ref BuildProject
+                EnvironmentVariables: '[{"name":"DEPLOYMENT_STRATEGY","value":"#{variables.DeploymentStrategy}","type":"PLAINTEXT"}]'
+              RunOrder: 1
+        - Name: AuthorizeChangeSet
+          Actions:
+            - Name: ReviewBuild
+              ActionTypeId: {Category: Approval, Owner: AWS, Provider: Manual, Version: '1'}
+              Configuration:
+                CustomData: Review source revision, packaged.yaml, review-summary.json and checksums before authorizing creation of the target change set.
+              RunOrder: 1
+        - Name: PrepareChangeSet
+          Actions:
+            - Name: CreateReviewedChangeSet
+              ActionTypeId: {Category: Deploy, Owner: AWS, Provider: CloudFormation, Version: '1'}
+              InputArtifacts: [{Name: BuildOutput}]
+              Configuration:
+                ActionMode: CHANGE_SET_REPLACE
+                StackName: !Ref TargetStackName
+                ChangeSetName: !Sub 'pipeline-reviewed-${TargetStackName}'
+                TemplatePath: BuildOutput::packaged.yaml
+                TemplateConfiguration: BuildOutput::stack-configuration.json
+                RoleArn: !Ref CloudFormationExecutionRoleArn
+                Capabilities: CAPABILITY_IAM
+              RunOrder: 1
+        - Name: ApproveDeployment
+          Actions:
+            - Name: ReviewExactChanges
+              ActionTypeId: {Category: Approval, Owner: AWS, Provider: Manual, Version: '1'}
+              Configuration:
+                CustomData: Inspect the exact CloudFormation change set. Reject unexpected infrastructure changes, function/API replacement, deletions or an untested rollback target. Approval authorizes execution.
+              RunOrder: 1
+        - Name: ExecuteApprovedChangeSet
+          Actions:
+            - Name: Deploy
+              ActionTypeId: {Category: Deploy, Owner: AWS, Provider: CloudFormation, Version: '1'}
+              Configuration:
+                ActionMode: CHANGE_SET_EXECUTE
+                StackName: !Ref TargetStackName
+                ChangeSetName: !Sub 'pipeline-reviewed-${TargetStackName}'
+              RunOrder: 1
+Outputs:
+  PipelineName:
+    Condition: ProvisionPipeline
+    Value: !Ref OrderPipeline
+  ArtifactBucketName:
+    Condition: ProvisionPipeline
+    Value: !Ref PipelineArtifacts
+  BuildProjectName:
+    Condition: ProvisionPipeline
+    Value: !Ref BuildProject

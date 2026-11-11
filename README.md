@@ -1,4 +1,73 @@
-# AWS Real-Time Order Processing Platform — Milestone 6
+# AWS Real-Time Order Processing Platform — Milestone 8 (local CI/CD implementation)
+
+## Milestone 8: optional CI/CD and safe Lambda releases
+
+Phase 1 update: an AVAILABLE GitHub connection has been verified and the **unexecuted** `milestone8-phase1-support` change set is ready for `aws-order-platform-dev-cicd`. It uses [cicd/phase1.yaml](cicd/phase1.yaml), with nine support additions and an exact-function code-only role that cannot bootstrap aliases or use CodeDeploy. Push detection is off and both approvals remain. Source files still need an approved commit/push before a GitHub build can use them. See [the Phase 1 change-set review](MILESTONE_8_PHASE_1_CHANGE_SET.md) for exact actions, IAM, source-access limits and costs. The original generic design below remains the future-phase reference; no support-stack execution or application deployment has occurred.
+
+Milestone 8 implementation is local, with a separately prepared **unexecuted Phase 1 support change set** as noted above. No pipeline resources or application deployment have been provisioned. The existing application template and handlers are unchanged by this milestone. [MILESTONE_8_PLAN.md](MILESTONE_8_PLAN.md) contains the original architecture, IAM, setup prerequisites, rollback runbook, optional resource changes, costs and DVA-C02 takeaways; the Phase 1 review records the subsequently narrowed IAM.
+
+[buildspec.yml](buildspec.yml) uses Java 17, Maven tests, Python release-safety tests, SAM lint/build/package and an explicit four-file release artifact. [cicd/pipeline.yaml](cicd/pipeline.yaml) defaults to disabled, consumes an existing approved GitHub CodeConnections ARN, disables push detection and has two manual gates: authorize change-set creation, then approve execution of the exact changes. [cicd/deployment-role.yaml](cicd/deployment-role.yaml) supplies a separate opt-in code-only CloudFormation role and a mandatory boundary for its narrow CodeDeploy role. Do not provision either template or authorize a connection until approved.
+
+The read-only GET /orders/{orderId} function demonstrates versions/alias strategies through generated templates. None is the default and changes nothing. Bootstrap establishes the live alias in a first approved release; later AllAtOnce, Canary10Percent5Minutes or Linear10PercentEvery1Minute releases use CodeDeploy. Alarm rollback covers Lambda errors/throttles and API 5xx (including HTTP 500 returned without a Lambda exception). No automatic test traffic or deployment hooks are created. The first alias adoption changes the API integration and recreates its invocation permission; the Lambda function and API themselves are not replaced.
+
+Local-only validation examples from the project root:
+
+```powershell
+mvn clean test
+.\.aws-sam\tooling\Scripts\python.exe -m unittest discover -s ci/tests -p 'test_*.py'
+.\.aws-sam\tooling\Scripts\python.exe -m ci.render_template --strategy Canary10Percent5Minutes --output .aws-sam/m8-Canary10Percent5Minutes.yaml
+.\.aws-sam\tooling\Scripts\python.exe -m ci.review_strategies
+sam validate --lint --template-file cicd/pipeline.yaml --profile order-platform --region us-east-1
+sam validate --lint --template-file cicd/deployment-role.yaml --profile order-platform --region us-east-1
+sam validate --lint --template-file .aws-sam/m8-Canary10Percent5Minutes.yaml --profile order-platform --region us-east-1
+sam build --template-file .aws-sam/m8-Canary10Percent5Minutes.yaml --build-dir .aws-sam/m8-build --profile order-platform --region us-east-1
+```
+
+Use the current workspace SAM CLI (`.\.aws-sam\tooling\Scripts\python.exe -m samcli`) if the global SAM version is older. Rendering and reviewing templates does not create aliases or change sets. **Do not run ci.prepare_release or the cloud buildspec locally expecting an offline build**: preparation reads the deployed stack, and sam package/finalize --upload-rollback-bundle upload artifacts in an approved cloud build. Current local checks do not upload anything.
+
+CloudFormation rollback restores stack resource/code properties when an update fails; CodeDeploy rollback restores traffic on the versioned alias during its deployment. Neither reverses DynamoDB writes, events, SNS deliveries or uploaded files. Keep compatible data contracts and an approved known-good version/template bundle. Missing traffic is not proof that a canary is healthy, and an alarm after a completed deployment does not trigger an automatic rollback here.
+
+Local results: **125 Maven tests and nine Python tests passed; generated canary SAM build succeeded; application, CI/CD and all strategy templates passed SAM lint validation.** No AWS connection, resources, change set, artifact upload or deployment was created. Enabling the optional pipeline/role templates would add ten support resources; alias/bootstrap and CodeDeploy application additions are listed separately in the Milestone 8 plan. Await explicit approval before any cloud action.
+
+## Milestone 7: private encrypted order attachments
+
+Milestone 7 backend is **deployed: UPDATE_COMPLETE**. It adds S3 presigned upload/download endpoints, a customer-managed KMS key, and a generated Secrets Manager key used to sign user-bound attachment references. All ten resumed verification checks passed, including encrypted versioned upload/download, content integrity, unauthorized 401 responses, REST endpoints, logs and AppSync infrastructure. An optional authenticated AppSync query is separately blocked by an expired dashboard token; backend IAM publication passed. See [MILESTONE_7_DEPLOYMENT.md](MILESTONE_7_DEPLOYMENT.md) for results, [MILESTONE_7_CHANGE_SET.md](MILESTONE_7_CHANGE_SET.md) for approved changes, and [MILESTONE_7_PLAN.md](MILESTONE_7_PLAN.md) for IAM/security limits.
+
+After a separately approved future deployment, use the existing **REST/Postman client access token** with orders/write and orders/read. Dashboard ID tokens cannot authorize these REST routes. The URL endpoints return HTTP 200; actual object bytes travel directly between your HTTP client and S3. No AWS credentials are needed by the uploading/downloading client.
+
+Example PowerShell verification against the deployed routes, using a fresh REST token:
+
+```powershell
+# Keep tokens, references, and URLs in memory; do not print these variables or enable tracing.
+$restToken = (Get-Content .aws-sam/access-token.txt -Raw).Trim()
+$apiUrl = '<ApiUrl stack output>'
+$orderId = '<existing order UUID>'
+$file = (Resolve-Path .\sample.txt).Path
+$bytes = [IO.File]::ReadAllBytes($file)
+$sha = [Security.Cryptography.SHA256]::Create()
+try { $checksum = [Convert]::ToBase64String($sha.ComputeHash($bytes)) }
+finally { $sha.Dispose() }
+$auth = @{ Authorization = "Bearer $restToken" }
+$body = @{ contentType = 'text/plain'; sizeBytes = $bytes.Length; checksumSHA256 = $checksum } | ConvertTo-Json
+$upload = Invoke-RestMethod -Method Post -Uri "$apiUrl/orders/$orderId/attachments/upload-url" -Headers $auth -ContentType 'application/json' -Body $body
+$headers = @{}
+foreach ($property in $upload.link.headers.PSObject.Properties) {
+  # The HTTP client supplies Host/Content-Length; Content-Type is passed explicitly below.
+  if ($property.Name -notin @('host', 'content-length', 'content-type')) { $headers[$property.Name] = [string]$property.Value[0] }
+}
+$null = Invoke-WebRequest -UseBasicParsing -Method Put -Uri $upload.link.url -Headers $headers -ContentType 'text/plain' -InFile $file
+$request = @{ attachmentToken = $upload.attachmentToken } | ConvertTo-Json
+$download = Invoke-RestMethod -Method Post -Uri "$apiUrl/orders/$orderId/attachments/download-url" -Headers $auth -ContentType 'application/json' -Body $request
+$null = Invoke-WebRequest -UseBasicParsing -Uri $download.link.url -OutFile .\downloaded-sample.txt
+# Compare hashes without displaying signed URLs or references.
+(Get-FileHash $file).Hash -eq (Get-FileHash .\downloaded-sample.txt).Hash
+```
+
+Required negative tests after approval: missing token → 401; missing scope → 403; invalid body/checksum/size or altered/cross-user/expired reference → 400; unknown order → 404; reused conditional PUT → 412; unsigned HTTP or wrong/missing SSE-KMS headers/key → denied; expired/tampered URL → denied. Verify GetSecretValue and KMS decryption work only for the intended secret/bucket prefix and that existing order/subscription/notification behavior remains intact. Never fetch the secret value merely to inspect it in a terminal.
+
+The bucket has **versioning enabled**. Current objects expire after **seven days**; noncurrent versions expire seven days after becoming noncurrent, and expired delete markers are cleaned up. Bytes can remain longer than seven days because version expiration and lifecycle processing are separate. Attachment references expire after **24 hours** and each S3 URL after **five minutes**. Bucket, bucket policy, KMS key and secret are retained on stack deletion, so they need an approved cleanup plan and can continue to incur charges. MIME checks are not malware scanning. Existing orders lack owner claims; the new routes isolate attachment access by Cognito subject but do not add order ownership. Use sample data. No dashboard attachment UI or browser S3 CORS is added.
+
+Local checks: `mvn clean test`, `sam build --profile order-platform --region us-east-1`, and `sam validate --lint --profile order-platform --region us-east-1`. Use the current workspace SAM tooling if the global version is older. The Milestone 7 plan records the full commands and results.
 
 ## Milestone 6: local AppSync dashboard implementation
 

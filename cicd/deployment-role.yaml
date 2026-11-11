@@ -1,0 +1,130 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Optional code-only CloudFormation service role; does not create a pipeline or deploy application resources
+Parameters:
+  EnableDeploymentRole:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+  TargetStackName:
+    Type: String
+    Default: aws-order-platform-dev
+    AllowedPattern: '^[A-Za-z][A-Za-z0-9-]{0,31}$'
+  TargetHttpApiId:
+    Type: String
+    AllowedPattern: '^[a-z0-9]+$'
+    Description: Existing OrdersApi physical ID; scope API access to this API only
+  DeploymentBucket:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: Existing application artifact bucket
+  PipelineArtifactBucket:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: Exact planned PipelineArtifactBucketName; bucket need not exist to create this role
+  LegacyCodePrefix:
+    Type: String
+    Default: milestone-6
+    AllowedPattern: '^[A-Za-z0-9_-]+$'
+    Description: Existing code/schema artifact prefix, read-only for transformation and initial rollback
+  LegacyAttachmentCodePrefix:
+    Type: String
+    Default: milestone-7
+    AllowedPattern: '^[A-Za-z0-9_-]+$'
+    Description: Existing attachment-code prefix, read-only for initial rollback
+Rules:
+  RequiredRegion:
+    Assertions:
+      - Assert: !Equals [!Ref AWS::Region, us-east-1]
+        AssertDescription: Use us-east-1
+Conditions:
+  ProvisionRole: !Equals [!Ref EnableDeploymentRole, 'true']
+Resources:
+  ReadDeploymentBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: ProvisionRole
+    Properties:
+      ManagedPolicyName: !Sub '${TargetStackName}-read-deployment-boundary'
+      Description: Hard ceiling for the application CodeDeploy role; cannot administer IAM or other functions
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [lambda:GetAlias, lambda:UpdateAlias, lambda:GetProvisionedConcurrencyConfig]
+            Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${TargetStackName}-GetOrderFunction-*:live'
+          - Effect: Allow
+            Action: cloudwatch:DescribeAlarms
+            Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${TargetStackName}-read-alias-*'
+  CloudFormationReleaseRole:
+    Type: AWS::IAM::Role
+    Condition: ProvisionRole
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudformation.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CodeAndReadAliasOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DeploymentBucket}/releases/${TargetStackName}/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DeploymentBucket}/${LegacyCodePrefix}/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DeploymentBucket}/${LegacyAttachmentCodePrefix}/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DeploymentBucket}/${TargetStackName}/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${PipelineArtifactBucket}/*'
+              - Effect: Allow
+                Action: [lambda:GetFunction, lambda:GetFunctionConfiguration, lambda:GetPolicy, lambda:UpdateFunctionCode]
+                Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${TargetStackName}-*'
+              - Effect: Allow
+                Action: [lambda:PublishVersion, lambda:ListVersionsByFunction, lambda:CreateAlias, lambda:UpdateAlias, lambda:DeleteAlias, lambda:GetAlias, lambda:ListAliases, lambda:AddPermission, lambda:RemovePermission]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${TargetStackName}-GetOrderFunction-*'
+                  - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${TargetStackName}-GetOrderFunction-*:*'
+              - Effect: Allow
+                Action: lambda:DeleteFunction
+                Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${TargetStackName}-GetOrderFunction-*:*'
+              - Effect: Allow
+                Action: [apigateway:GET, apigateway:PATCH, apigateway:PUT, apigateway:POST, apigateway:DELETE]
+                Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/${TargetHttpApiId}/*'
+              - Effect: Allow
+                Action: [apigateway:GET, apigateway:PATCH, apigateway:PUT]
+                Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/${TargetHttpApiId}'
+              - Effect: Allow
+                Action: [cloudwatch:PutMetricAlarm, cloudwatch:DeleteAlarms, cloudwatch:DescribeAlarms, cloudwatch:TagResource, cloudwatch:UntagResource, cloudwatch:ListTagsForResource]
+                Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${TargetStackName}-read-alias-*'
+              - Effect: Allow
+                Action: iam:CreateRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${TargetStackName}-ReadDeploymentRole-*'
+                Condition:
+                  StringEquals: {'iam:PermissionsBoundary': !Ref ReadDeploymentBoundary}
+              - Effect: Allow
+                Action: [iam:DeleteRole, iam:GetRole, iam:PutRolePolicy, iam:DeleteRolePolicy, iam:GetRolePolicy, iam:ListRolePolicies, iam:TagRole, iam:UntagRole]
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${TargetStackName}-ReadDeploymentRole-*'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${TargetStackName}-ReadDeploymentRole-*'
+                Condition: {StringEquals: {'iam:PassedToService': codedeploy.amazonaws.com}}
+              - Effect: Allow
+                Action: [codedeploy:CreateApplication, codedeploy:DeleteApplication, codedeploy:GetApplication, codedeploy:CreateDeploymentGroup, codedeploy:UpdateDeploymentGroup, codedeploy:DeleteDeploymentGroup, codedeploy:GetDeploymentGroup, codedeploy:GetDeployment, codedeploy:CreateDeployment, codedeploy:RegisterApplicationRevision, codedeploy:TagResource, codedeploy:UntagResource, codedeploy:ListTagsForResource]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:application:${TargetStackName}-*'
+                  - !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentgroup:${TargetStackName}-*/*'
+              - Effect: Allow
+                Action: codedeploy:GetDeploymentConfig
+                Resource: !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentconfig:CodeDeployDefault.Lambda*'
+              - Effect: Allow
+                Action: [codedeploy:CreateCloudFormationDeployment, codedeploy:StopDeployment]
+                Resource: '*'
+                Condition: {StringEquals: {'aws:RequestedRegion': !Ref AWS::Region}}
+Outputs:
+  CloudFormationExecutionRoleArn:
+    Condition: ProvisionRole
+    Value: !GetAtt CloudFormationReleaseRole.Arn
+  ReadDeploymentBoundaryArn:
+    Condition: ProvisionRole
+    Value: !Ref ReadDeploymentBoundary

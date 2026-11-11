@@ -1,0 +1,47 @@
+version: 0.2
+env:
+  shell: bash
+  variables:
+    SAM_CLI_TELEMETRY: '0'
+    DEPLOYMENT_STRATEGY: None
+phases:
+  install:
+    runtime-versions:
+      java: corretto17
+      python: '3.12'
+    commands:
+      - python -m pip install --disable-pip-version-check --no-input aws-sam-cli==1.171.0 cfn-lint==1.58.0
+  pre_build:
+    commands:
+      - test "$AWS_DEFAULT_REGION" = us-east-1
+      - test -n "$DEPLOYMENT_BUCKET"
+      - test -n "$TARGET_STACK_NAME"
+      - java -version
+      - python -m ci.prepare_release --strategy "$DEPLOYMENT_STRATEGY" --stack "$TARGET_STACK_NAME" --region "$AWS_DEFAULT_REGION"
+  build:
+    commands:
+      - mvn -B -ntp clean test
+      - python -m unittest discover -s ci/tests -p 'test_*.py'
+      - python -m ci.review_strategies
+      - sam validate --lint --template-file .aws-sam/release/strategy.yaml --region "$AWS_DEFAULT_REGION"
+      - sam validate --lint --template-file cicd/pipeline.yaml --region "$AWS_DEFAULT_REGION"
+      - sam validate --lint --template-file cicd/deployment-role.yaml --region "$AWS_DEFAULT_REGION"
+      - sam build --template-file .aws-sam/release/strategy.yaml --build-dir .aws-sam/ci-build --region "$AWS_DEFAULT_REGION"
+      - sam package --template-file .aws-sam/ci-build/template.yaml --s3-bucket "$DEPLOYMENT_BUCKET" --s3-prefix "releases/$TARGET_STACK_NAME" --output-template-file .aws-sam/release/packaged.yaml --region "$AWS_DEFAULT_REGION"
+  post_build:
+    commands:
+      - test "$CODEBUILD_BUILD_SUCCEEDING" = 1
+      - python -m ci.finalize_artifact --upload-rollback-bundle
+reports:
+  "$TEST_REPORT_GROUP_ARN":
+    files:
+      - 'TEST-*.xml'
+    base-directory: target/surefire-reports
+    file-format: JUNITXML
+artifacts:
+  base-directory: .aws-sam/release
+  files:
+    - packaged.yaml
+    - stack-configuration.json
+    - review-summary.json
+    - checksums.sha256

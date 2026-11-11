@@ -33,14 +33,14 @@ class AuthenticationTemplateTest {
             var props = event.path("Properties");
             assertEquals("OrdersApi", props.path("ApiId").asText());
             assertEquals("CognitoJwtAuthorizer", props.path("Auth").path("Authorizer").asText());
-            String expected = switch (props.path("Method").asText()) {
+            String expected = props.path("Path").asText().endsWith("/attachments/download-url") ? "orders/read" : switch (props.path("Method").asText()) {
                 case "POST" -> "orders/write";
                 case "GET" -> "orders/read";
                 default -> throw new AssertionError("Unexpected HTTP route");
             };
             assertEquals(Set.of(expected), strings(props.path("Auth").path("AuthorizationScopes")));
         }));
-        assertEquals(2, routes[0]);
+        assertEquals(4, routes[0]);
     }
 
     @Test void gatewayValidatesCognitoIssuerClientAndScopesByDefault() {

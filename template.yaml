@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: Milestone 6 order platform with a Cognito-protected AppSync dashboard
+Description: Milestone 7 order platform with private encrypted order attachments
 Parameters:
   DashboardCallbackUrl:
     Type: String
@@ -33,6 +33,196 @@ Globals:
       Variables:
         ORDERS_TABLE: !Ref OrdersTable
 Resources:
+  AttachmentKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Encrypt order attachments and their reference signing secret
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnableAccountIAMPolicies
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+  AttachmentKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${AWS::StackName}-attachments'
+      TargetKeyId: !Ref AttachmentKey
+  AttachmentSigningSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Generated HMAC key for caller-bound order attachment references; never returned to clients
+      KmsKeyId: !GetAtt AttachmentKey.Arn
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+        IncludeSpace: false
+        RequireEachIncludedType: true
+  OrderAttachmentsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt AttachmentKey.Arn
+            BucketKeyEnabled: false
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireLearningAttachments
+            Status: Enabled
+            ExpirationInDays: 7
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          - Id: RemoveExpiredDeleteMarkers
+            Status: Enabled
+            ExpiredObjectDeleteMarker: true
+  OrderAttachmentsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref OrderAttachmentsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt OrderAttachmentsBucket.Arn
+              - !Sub '${OrderAttachmentsBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+          - Sid: RequireExplicitKmsEncryption
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${OrderAttachmentsBucket.Arn}/*'
+            Condition:
+              StringNotEquals:
+                s3:x-amz-server-side-encryption: aws:kms
+          - Sid: RequireCorrectKey
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${OrderAttachmentsBucket.Arn}/*'
+            Condition:
+              StringNotEquals:
+                s3:x-amz-server-side-encryption-aws-kms-key-id: !GetAtt AttachmentKey.Arn
+          - Sid: BoundSignatureAge
+            Effect: Deny
+            Principal: '*'
+            Action: [s3:GetObject, s3:PutObject]
+            Resource: !Sub '${OrderAttachmentsBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                s3:authType: REST-QUERY-STRING
+              NumericGreaterThan:
+                s3:signatureAge: 300000
+  AttachmentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  AttachmentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: OrderAttachmentLinks
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt OrdersTable.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub '${OrderAttachmentsBucket.Arn}/orders/*'
+              - Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource: !GetAtt AttachmentKey.Arn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 's3.${AWS::Region}.amazonaws.com'
+                  StringLike:
+                    kms:EncryptionContext:aws:s3:arn: !Sub '${OrderAttachmentsBucket.Arn}/orders/*'
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AttachmentSigningSecret
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: !GetAtt AttachmentKey.Arn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+                    kms:EncryptionContext:SecretARN: !Ref AttachmentSigningSecret
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${AttachmentLogGroup}:log-stream:*'
+  AttachmentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: com.example.orders.AttachmentHandler::handleRequest
+      Role: !GetAtt AttachmentRole.Arn
+      Environment:
+        Variables:
+          ATTACHMENTS_BUCKET: !Ref OrderAttachmentsBucket
+          ATTACHMENTS_KEY_ARN: !GetAtt AttachmentKey.Arn
+          ATTACHMENT_SECRET_ARN: !Ref AttachmentSigningSecret
+      LoggingConfig:
+        LogGroup: !Ref AttachmentLogGroup
+        LogFormat: Text
+      Events:
+        UploadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /orders/{orderId}/attachments/upload-url
+            Method: POST
+            PayloadFormatVersion: '2.0'
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+              AuthorizationScopes: [orders/write]
+        DownloadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /orders/{orderId}/attachments/download-url
+            Method: POST
+            PayloadFormatVersion: '2.0'
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+              AuthorizationScopes: [orders/read]
   DashboardUserPoolClient:
     Type: AWS::Cognito::UserPoolClient
     Properties:
@@ -758,6 +948,13 @@ Resources:
               AuthorizationScopes:
                 - orders/read
 Outputs:
+  OrderAttachmentsBucketName:
+    Value: !Ref OrderAttachmentsBucket
+  AttachmentKmsKeyArn:
+    Value: !GetAtt AttachmentKey.Arn
+  AttachmentSigningSecretArn:
+    Description: Secret identifier only; secret value is never output
+    Value: !Ref AttachmentSigningSecret
   AppSyncGraphqlUrl:
     Value: !GetAtt OrderGraphqlApi.GraphQLUrl
   AppSyncApiId:
